@@ -106,10 +106,29 @@ class ZeroAdvantageFilter:
     enforce: bool = True
 
     def check(self, rollout: vf.RolloutOutput) -> FilterResult:
-        advantage = rollout.get("advantage")
+        # Inspect raw (undiscounted/unshaped) advantage so the filter only
+        # responds to verdict-level signal and stays unaffected by reward
+        # shaping (length_penalty, discount_factor). Falls back to "advantage"
+        # for backward-compat when raw isn't populated.
+        advantage = rollout.get("advantage_raw")
+        if advantage is None:
+            advantage = rollout.get("advantage")
         if advantage is not None and advantage == 0.0:
             return FilterResult(detected=True)
         return FilterResult(detected=False)
+
+
+def is_under_token_budget(prompt_ids: list[int], completion_ids: list[int], max_tokens: int) -> bool:
+    """Return True if the sample is strictly under the trainer's token budget.
+
+    Strict inequality on purpose: samples whose length equals `max_tokens` may
+    have been silently capped by an upstream stage (env / scheduler / packer)
+    even when the trainer's own `prepare_sample` would not truncate them. Both
+    over-budget and at-budget samples are degraded training signal — and for
+    multimodal samples can break alignment between `input_ids` and
+    `image_grid_thw` — so the cheapest safe rule is to drop the trace.
+    """
+    return len(prompt_ids) + len(completion_ids) < max_tokens
 
 
 def setup_filter(config: FilterConfig, vocab_size: int) -> RolloutFilter:

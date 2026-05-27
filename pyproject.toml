@@ -109,6 +109,19 @@ all = [
     "prime-rl[flash-attn-3]",
     "prime-rl[flash-attn-cute]",
 ]
+# A2J-specific patch-deps: required by cuarm's submit scripts and judge env,
+# but not in prime-rl core. Without these, `uv sync` strips them out and the
+# next EAI submit fails on a ModuleNotFoundError in preflight.
+#   pysocks   — SSH ProxyCommand via SOCKS5 (~/bin/socks-nc.py)
+#   docker    — DockerWorkspace + preflight checks in submit scripts
+#   paramiko  — SSH over the docker.DockerClient SSHClient transport
+#   gradio    — visualize_rollouts.py / rollout_viewer.py dashboards
+cuarm = [
+    "pysocks>=1.7.1",
+    "docker>=7.0.0",
+    "paramiko>=3.0.0",
+    "gradio>=4.0.0",
+]
 
 [dependency-groups]
 mamba-ssm = [
@@ -176,6 +189,10 @@ override-dependencies = [
     "transformers>=5.1.0.dev0",
     "torch>=2.9.0",
     "openenv-core",
+    # Worker's nvcc rejects 0.1.9's cp.async.bulk.tensor PTX state-space.
+    # vLLM 0.21 pins ==0.1.9 but tilelang is source-only; 0.1.8 satisfies
+    # vLLM's call surface at runtime.
+    "tilelang==0.1.8",
 ]
 
 [tool.uv.exclude-newer-package]

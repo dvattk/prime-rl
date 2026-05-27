@@ -457,6 +457,12 @@ class DefaultAdvantageConfig(BaseConfig):
     length_penalty: LengthPenaltyConfig | None = None
     """Correctness-gated length penalty. ``tokens`` shapes by weighted token cost; ``turns`` shapes by trajectory turn count; None disables shaping. In mixed groups, lower-cost correct rollouts get amplified advantage (up to 2x), higher-cost correct rollouts are unchanged, incorrect untouched. In all-correct groups, below-average-cost rollouts get advantage in [0, 1], others get 0."""
 
+    discount_factor: float = Field(default=1.0, ge=0.0, le=1.0)
+    """Discount factor γ ∈ [0,1] applied to per-rollout reward as γ^L · reward (where L is num_turns by default). The zero-advantage filter operates on UNDISCOUNTED raw advantages while the discounted advantages are sent to the trainer. 1.0 disables discounting (default). Mutually exclusive with length_penalty."""
+
+    discount_basis: Literal["num_turns", "completion_length"] = "num_turns"
+    """What L is in γ^L. ``num_turns`` (default; intuitive for multi-turn agents) or ``completion_length`` (token count). Only matters when ``discount_factor < 1.0``."""
+
 
 class CustomAdvantageConfig(BaseConfig):
     type: Literal["custom"] = "custom"

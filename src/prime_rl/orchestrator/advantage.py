@@ -27,9 +27,18 @@ class AdvantageInputs:
 
 @dataclass
 class AdvantageOutputs:
-    """Outputs from advantage computation of a single group."""
+    """Outputs from advantage computation of a single group.
+
+    `advantages` is the signal sent to the trainer (may include length-based
+    shaping or a discount-factor multiplier on the reward). `advantages_raw`
+    is the corresponding signal computed from undiscounted/unshaped rewards;
+    the zero-advantage filter inspects this so the filter never depends on
+    the shaped/discounted signal. If None, the filter falls back to
+    `advantages`.
+    """
 
     advantages: list[float]
+    advantages_raw: list[float] | None = None
 
 
 AdvantageFn = Callable[..., AdvantageOutputs]
@@ -47,27 +56,55 @@ entry per rollout. `compute_advantages` calls it once per group.
 def default_advantage_fn(
     inputs: AdvantageInputs,
     length_penalty: LengthPenaltyConfig | None = None,
+    discount_factor: float = 1.0,
+    discount_basis: str = "num_turns",
 ) -> AdvantageOutputs:
     """Default GRPO advantage for a single group: reward minus per-group baseline.
 
     `length_penalty` enables correctness-gated efficiency shaping over a per-rollout
     cost: tokens (weighted completion + tool-response) or trajectory turn count.
+
+    With `discount_factor < 1.0`, the training advantage uses γ^L·reward (where
+    L is `num_turns` or `completion_length` per `discount_basis`), while the
+    raw advantage stays on undiscounted reward — letting the zero-advantage
+    filter operate on correctness-only signal even when training receives a
+    brevity-shaped gradient. Mutually exclusive with `length_penalty`.
     """
     rewards = torch.tensor([r["reward"] for r in inputs.rollouts], dtype=torch.float32)
 
     if isinstance(length_penalty, TokensLengthPenaltyConfig):
+        if discount_factor != 1.0:
+            raise ValueError("length_penalty and discount_factor (<1.0) are mutually exclusive")
         w_c = length_penalty.completion_weight
         w_t = length_penalty.tool_response_weight
         costs = torch.tensor(
             [w_c * get_model_completion_len(r) + w_t * get_tool_response_len(r) for r in inputs.rollouts],
             dtype=rewards.dtype,
         )
-        return AdvantageOutputs(advantages=_efficiency_shaping(rewards, costs).tolist())
+        adv = _efficiency_shaping(rewards, costs).tolist()
+        return AdvantageOutputs(advantages=adv, advantages_raw=adv)
     if isinstance(length_penalty, TurnsLengthPenaltyConfig):
+        if discount_factor != 1.0:
+            raise ValueError("length_penalty and discount_factor (<1.0) are mutually exclusive")
         costs = torch.tensor([get_num_turns(r) for r in inputs.rollouts], dtype=rewards.dtype)
-        return AdvantageOutputs(advantages=_efficiency_shaping(rewards, costs).tolist())
+        adv = _efficiency_shaping(rewards, costs).tolist()
+        return AdvantageOutputs(advantages=adv, advantages_raw=adv)
 
-    return AdvantageOutputs(advantages=(rewards - rewards.mean()).tolist())
+    advantages_raw = (rewards - rewards.mean()).tolist()
+
+    if discount_factor == 1.0:
+        return AdvantageOutputs(advantages=advantages_raw, advantages_raw=advantages_raw)
+
+    if discount_basis == "num_turns":
+        L = torch.tensor([get_num_turns(r) for r in inputs.rollouts], dtype=rewards.dtype)
+    elif discount_basis == "completion_length":
+        L = torch.tensor([get_model_completion_len(r) for r in inputs.rollouts], dtype=rewards.dtype)
+    else:
+        raise ValueError(f"Unknown discount_basis={discount_basis!r}")
+
+    discounted_rewards = rewards * (discount_factor**L)
+    advantages_disc = (discounted_rewards - discounted_rewards.mean()).tolist()
+    return AdvantageOutputs(advantages=advantages_disc, advantages_raw=advantages_raw)
 
 
 def _efficiency_shaping(
@@ -119,7 +156,12 @@ def setup_advantage_fn(config: AdvantageConfig) -> AdvantageFn:
         return advantage_fn
 
     def advantage_fn(inputs: AdvantageInputs) -> AdvantageOutputs:
-        return default_advantage_fn(inputs, length_penalty=config.length_penalty)
+        return default_advantage_fn(
+            inputs,
+            length_penalty=config.length_penalty,
+            discount_factor=config.discount_factor,
+            discount_basis=config.discount_basis,
+        )
 
     return advantage_fn
 
@@ -147,5 +189,7 @@ def compute_advantages(
 
     for group in groups_by_example.values():
         result = advantage_fn(AdvantageInputs(rollouts=group))
-        for rollout, advantage in zip(group, result.advantages):
+        raws = result.advantages_raw if result.advantages_raw is not None else result.advantages
+        for rollout, advantage, advantage_raw in zip(group, result.advantages, raws):
             rollout["advantage"] = advantage
+            rollout["advantage_raw"] = advantage_raw

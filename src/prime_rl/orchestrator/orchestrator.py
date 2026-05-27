@@ -37,7 +37,7 @@ from prime_rl.configs.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.buffer import Buffer
 from prime_rl.orchestrator.ckpt import Progress, setup_ckpt_manager
 from prime_rl.orchestrator.envs import EvalEnv, EvalEnvs, TrainEnvs
-from prime_rl.orchestrator.filters import apply_filters, setup_filters
+from prime_rl.orchestrator.filters import apply_filters, is_under_token_budget, setup_filters
 from prime_rl.orchestrator.scheduler import Scheduler
 from prime_rl.orchestrator.utils import (
     compute_teacher_logprobs,
@@ -440,6 +440,33 @@ async def orchestrate(config: OrchestratorConfig):
                 f"Only {n_trainable}/{num_rollouts} rollouts in the batch are trainable "
                 f"({trainable_ratio:.1%}) - this can mean the tasks are too easy or too hard for the "
                 "model, consider reviewing the task difficulty of your environment(s)"
+            )
+
+        # Drop traces that exceed the trainer's seq_len budget — DROP, not
+        # mask. Masking leaves pixel_values + image_grid_thw attached, so the
+        # forward pass still runs on these rollouts and crashes when input_ids
+        # were truncated mid-image (image-tokens stripped while pixel_values
+        # stayed). Removing the rollout from the list means the trainer never
+        # sees it.
+        before_count = len(train_rollouts)
+        kept: list = []
+        for rollout in train_rollouts:
+            if not rollout["trajectory"]:
+                kept.append(rollout)
+                continue
+            last_step = rollout["trajectory"][-1]
+            tokens = last_step.get("tokens")
+            if tokens is None:
+                kept.append(rollout)
+                continue
+            if is_under_token_budget(tokens["prompt_ids"], tokens["completion_ids"], config.seq_len):
+                kept.append(rollout)
+        over_budget_count = before_count - len(kept)
+        train_rollouts = kept
+        if over_budget_count:
+            logger.info(
+                f"over_token_budget filter dropped {over_budget_count}/{before_count} rollouts "
+                f"(seq_len cap={config.seq_len})"
             )
 
         # Save train rollouts to disk (fire-and-forget background thread)
